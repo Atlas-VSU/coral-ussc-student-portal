@@ -47,9 +47,9 @@ export default function TermsSelectionPage({
     void fetchTerms();
   }, [studentData.studentId]);
 
-  // A retired student is no longer enrolled anywhere, so what they can still
-  // reach is their own history: viewable, not payable.
-  const isViewOnly = studentData.isArchived === true;
+  // A retired student is not enrolled for the current active term, but earlier
+  // terms with records remain selectable and payable so they can settle past dues.
+  const isNotEnrolledCurrently = studentData.isArchived === true;
 
   /**
    * Whether the student was enrolled in a term.
@@ -63,7 +63,7 @@ export default function TermsSelectionPage({
    * `isDeleted` by hand. The direct signal settles the current term.
    */
   const isEnrolled = (term: Term) => {
-    if (term.isActive && isViewOnly) return false;
+    if (term.isActive && isNotEnrolledCurrently) return false;
     return term.hasRecords !== false;
   };
 
@@ -82,7 +82,11 @@ export default function TermsSelectionPage({
     // without this the button simply stops responding for the whole request.
     setIsAdvancing(true);
     try {
-      await onNext({ AY: selected.AY, semester: selected.semester });
+      await onNext({
+        AY: selected.AY,
+        semester: selected.semester,
+        isActive: Boolean(selected.isActive),
+      });
     } finally {
       setIsAdvancing(false);
     }
@@ -158,7 +162,7 @@ export default function TermsSelectionPage({
                       </p>
                       <p className="text-xs text-warning-foreground font-medium mt-0.5">
                         {openableTerms.length > 0
-                          ? "Your earlier terms are listed below. They are view only — you can review your records and payments, but no new payment can be made against them."
+                          ? "Your earlier terms are listed below. You can still select a past term to review your records and settle any remaining fees or fines."
                           : "We could not find any records for you in the terms listed. Please contact your organization."}
                       </p>
                     </div>
@@ -201,10 +205,6 @@ export default function TermsSelectionPage({
                                   ? "You are not enrolled for this term"
                                   : "No records for this term"}
                               </p>
-                            ) : isViewOnly ? (
-                              <p className="text-xs font-medium text-muted-foreground">
-                                View only — records and payment history
-                              </p>
                             ) : null}
                           </div>
                         </div>
@@ -238,7 +238,7 @@ export default function TermsSelectionPage({
                 </>
               ) : (
                 <>
-                  {isViewOnly ? "View Records" : "View Organizations"}
+                  View Organizations
                 </>
               )}
             </Button>

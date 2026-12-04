@@ -12,8 +12,8 @@ export interface StudentData {
 export interface TermData {
   AY: string;
   semester: string;
-  /** Only the active term accepts new payments. Past terms are opened read-only
-   *  so a student can still look at what they paid and what was cleared. */
+  /** True when this is the currently active academic term. Used to guard
+   *  enrollment rules (retired students cannot pay active-term dues, only past terms). */
   isActive?: boolean;
 }
 
@@ -274,7 +274,7 @@ export interface TermsSelectionPageProps {
   studentData: StudentData;
   currentStep: 1 | 2 | 3 | 4 | 5;
   onBack: () => void;
-  onNext: (selectedTerm: { AY: string; semester: string }) => void | Promise<void>;
+  onNext: (selectedTerm: TermData) => void | Promise<void>;
 }
 
 export interface VerificationFormData {
