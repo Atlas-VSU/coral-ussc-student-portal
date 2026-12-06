@@ -33,4 +33,4 @@ export interface ProgramOption {
   label: string;
 }
 
-export type UpdateInfoStep = "verify" | "email" | "sent";
+export type UpdateInfoStep = "verify" | "email" | "new-email" | "sent";
