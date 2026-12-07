@@ -1,36 +1,21 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import {
-  CheckCircle,
-  ChevronLeft,
-  Loader2,
-  Mail,
-  Search,
-  UserCheck,
-} from "lucide-react";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { toast } from "sonner";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { UpdateInformationDialogProps, ProgramOption, UpdateInfoStep } from "../types";
+import { isStrictValidEmail, normalizeEmail } from "@/lib/email-validation";
+import {
+  UpdateInformationDialogProps,
+  ProgramOption,
+  UpdateInfoStep,
+} from "../types";
+import { VerifyIdentityStep, VerifyFormData } from "./update-info-steps/VerifyIdentityStep";
+import { ConfirmEmailStep } from "./update-info-steps/ConfirmEmailStep";
+import { NewEmailRecoveryStep } from "./update-info-steps/NewEmailRecoveryStep";
+import { LinkSentStep } from "./update-info-steps/LinkSentStep";
 
 const FALLBACK_PROGRAMS: ProgramOption[] = [
   { value: "bscs", label: "Bachelor of Science in Computer Science" },
@@ -44,10 +29,6 @@ const verifySchema = z.object({
     .regex(/^\d{2}-\d-\d{5}$/, "Format: XX-X-XXXXX (e.g. 25-1-12345)"),
   programId: z.string().min(1, "Please select your program"),
 });
-
-type VerifyFormData = z.infer<typeof verifySchema>;
-
-
 
 export function UpdateInformationDialog({
   isOpen,
@@ -65,24 +46,25 @@ export function UpdateInformationDialog({
   const [verifiedProgramId, setVerifiedProgramId] = useState("");
   const [verifiedStudentName, setVerifiedStudentName] = useState("");
 
-  // Step 2
+  // Step 2 (Email confirmation & recovery)
   const [maskedEmail, setMaskedEmail] = useState("");
+  const [hasValidEmail, setHasValidEmail] = useState(true);
+  const [emailIssue, setEmailIssue] = useState<"missing" | "malformed" | null>(null);
+  const [newEmail, setNewEmail] = useState("");
+  const [confirmNewEmail, setConfirmNewEmail] = useState("");
+  const [newEmailError, setNewEmailError] = useState<string | null>(null);
+  const [recaptchaToken, setRecaptchaToken] = useState<string | null>(null);
   const [isSending, setIsSending] = useState(false);
+  const [sentToDisplay, setSentToDisplay] = useState("");
+  const [sentIsEmailChange, setSentIsEmailChange] = useState(false);
 
-  const {
-    register,
-    handleSubmit,
-    setValue,
-    clearErrors,
-    watch,
-    reset: resetForm,
-    formState: { errors },
-  } = useForm<VerifyFormData>({
+  const recaptchaConfigured = Boolean(process.env.NEXT_PUBLIC_RECAPTCHA_V2_SITE_KEY);
+  const recaptchaVerified = recaptchaConfigured ? Boolean(recaptchaToken) : true;
+
+  const form = useForm<VerifyFormData>({
     resolver: zodResolver(verifySchema),
     defaultValues: { studentId: "", programId: "" },
   });
-
-  const programValue = watch("programId");
 
   useEffect(() => {
     if (!isOpen) return;
@@ -96,7 +78,10 @@ export function UpdateInformationDialog({
           throw new Error(data.error || "Failed to load programs.");
         }
         const mapped: ProgramOption[] = data.programs
-          .map((p: any) => ({ value: p.id, label: p.name || p.shortName || p.acronym || p.id }))
+          .map((p: { id: string; name?: string; shortName?: string; acronym?: string }) => ({
+            value: p.id,
+            label: p.name || p.shortName || p.acronym || p.id,
+          }))
           .sort((a: ProgramOption, b: ProgramOption) => a.label.localeCompare(b.label));
         if (mapped.length > 0) setPrograms(mapped);
       } catch {
@@ -109,6 +94,13 @@ export function UpdateInformationDialog({
     void load();
   }, [isOpen]);
 
+  const resetRecoveryState = () => {
+    setNewEmail("");
+    setConfirmNewEmail("");
+    setNewEmailError(null);
+    setRecaptchaToken(null);
+  };
+
   const handleOpenChange = (open: boolean) => {
     if (!open) {
       setStep("verify");
@@ -117,7 +109,12 @@ export function UpdateInformationDialog({
       setVerifiedProgramId("");
       setVerifiedStudentName("");
       setMaskedEmail("");
-      resetForm();
+      setHasValidEmail(true);
+      setEmailIssue(null);
+      setSentToDisplay("");
+      setSentIsEmailChange(false);
+      resetRecoveryState();
+      form.reset();
     }
     onOpenChange(open);
   };
@@ -132,34 +129,103 @@ export function UpdateInformationDialog({
         body: JSON.stringify({ studentId: data.studentId.trim(), program: data.programId }),
       });
       const result = await res.json();
-      if (!res.ok || !result.success) throw new Error(result.error || "Unable to verify student.");
+      if (!res.ok || !result.success) {
+        throw new Error(result.error || "Unable to verify student.");
+      }
+      if (result.student?.isArchived) {
+        throw new Error(
+          "This student record is archived (not currently enrolled) and cannot be updated online. Please contact your organization officer."
+        );
+      }
+
+      const validEmail = Boolean(result.student?.hasValidEmail);
       setVerifiedStudentId(data.studentId.trim());
       setVerifiedProgramId(data.programId);
       setVerifiedStudentName(result.student?.name ?? "");
       setMaskedEmail(result.student?.maskedEmail ?? "");
-      setStep("email");
-    } catch (err: any) {
-      setVerifyError(err.message || "Verification failed. Please try again.");
+      setHasValidEmail(validEmail);
+      setEmailIssue((result.student?.emailIssue ?? null) as "missing" | "malformed" | null);
+      resetRecoveryState();
+      setStep(validEmail ? "email" : "new-email");
+    } catch (err: unknown) {
+      setVerifyError(err instanceof Error ? err.message : "Verification failed. Please try again.");
     } finally {
       setIsVerifying(false);
     }
   };
 
-  const handleSendLink = async (e: React.FormEvent) => {
+  const handleSendRegisteredLink = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSending(true);
     try {
       const res = await fetch("/api/send-update-link", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ studentId: verifiedStudentId, programId: verifiedProgramId }),
+        body: JSON.stringify({
+          studentId: verifiedStudentId,
+          programId: verifiedProgramId,
+          mode: "registered",
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to send link.");
+      setSentToDisplay(maskedEmail);
+      setSentIsEmailChange(false);
       toast.success("Update link sent!");
       setStep("sent");
-    } catch (err: any) {
-      toast.error(err.message || "Something went wrong. Please try again.");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+    } finally {
+      setIsSending(false);
+    }
+  };
+
+  const handleSendNewEmailLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNewEmailError(null);
+
+    const trimmed = newEmail.trim();
+    const trimmedConfirm = confirmNewEmail.trim();
+
+    if (!isStrictValidEmail(trimmed)) {
+      setNewEmailError(
+        "Please enter a valid email address (check for typos like extra dots or spaces)."
+      );
+      return;
+    }
+    if (normalizeEmail(trimmed) !== normalizeEmail(trimmedConfirm)) {
+      setNewEmailError("Email addresses do not match. Please re-check both fields.");
+      return;
+    }
+    if (recaptchaConfigured && !recaptchaToken) {
+      setNewEmailError("Please complete the reCAPTCHA verification.");
+      return;
+    }
+
+    setIsSending(true);
+    try {
+      const res = await fetch("/api/send-update-link", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          studentId: verifiedStudentId,
+          programId: verifiedProgramId,
+          mode: "new_email",
+          newEmail: trimmed,
+          recaptchaToken: recaptchaToken ?? "",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to send verification link.");
+
+      setSentToDisplay(trimmed);
+      setSentIsEmailChange(Boolean(data.isEmailChange ?? data.mode === "new_email"));
+      toast.success("Verification link sent!");
+      setStep("sent");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Something went wrong. Please try again.";
+      setNewEmailError(msg);
+      toast.error(msg);
     } finally {
       setIsSending(false);
     }
@@ -167,132 +233,72 @@ export function UpdateInformationDialog({
 
   return (
     <Dialog open={isOpen} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-w-md bg-white text-foreground rounded-2xl drop-shadow-[4px_4px_0px_rgba(139,195,74,0.1)] border border-brand-green/20 p-8 overflow-hidden">
-        {/* Top-left corner accent */}
+      <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto bg-white text-foreground rounded-2xl drop-shadow-[4px_4px_0px_rgba(139,195,74,0.1)] border border-brand-green/20 p-8">
         <div className="absolute top-0 left-0 w-20 h-3 rounded-br-full bg-linear-to-r from-brand-leaf to-brand-green" />
         <div className="absolute top-0 left-0 w-3 h-20 rounded-br-full bg-linear-to-r from-brand-leaf to-brand-green" />
 
         {step === "verify" && (
-          <>
-            <DialogHeader className="items-center text-center relative z-10">
-              <DialogTitle className="text-2xl font-extrabold bg-linear-to-r from-brand-leaf to-brand-green text-transparent bg-clip-text w-full text-center">
-                Verify Your Identity
-              </DialogTitle>
-              <DialogDescription className="text-muted-foreground text-sm max-w-sm text-center text-brand-green">
-                Enter your Student ID and program to confirm your identity before updating your record.
-              </DialogDescription>
-            </DialogHeader>
-
-            <form onSubmit={handleSubmit(onVerifySubmit)} className="space-y-5 mt-6">
-              <div className="space-y-2">
-                <Label className="text-brand-green font-bold text-sm">Student ID</Label>
-                <Input
-                  {...register("studentId")}
-                  placeholder="25-1-12345"
-                  disabled={isVerifying}
-                />
-                {errors.studentId ? (
-                  <p className="text-xs text-destructive">{errors.studentId.message}</p>
-                ) : (
-                  <p className="text-xs text-brand-green/90">Format: XX-X-XXXXX</p>
-                )}
-              </div>
-
-              <div className="space-y-2">
-                <Label className="text-brand-green font-bold text-sm">Program</Label>
-                <Select
-                  disabled={isLoadingPrograms || isVerifying}
-                  value={programValue}
-                  onValueChange={(val) => { setValue("programId", val, { shouldValidate: true }); clearErrors("programId"); }}
-                >
-                  <SelectTrigger className={`w-full truncate ${errors.programId ? "border-destructive" : ""}`}>
-                    <SelectValue placeholder={isLoadingPrograms ? "Loading programs…" : "Select your program"} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {programs.map((p) => (
-                      <SelectItem key={p.value} value={p.value}>
-                        {p.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                {programLoadError && <p className="text-xs text-warning-foreground">{programLoadError}</p>}
-                {errors.programId && <p className="text-xs text-destructive">{errors.programId.message}</p>}
-              </div>
-
-              {verifyError && (
-                <p className="text-sm text-destructive rounded-lg bg-destructive/10 border border-destructive/20 px-4 py-3 font-medium">
-                  {verifyError}
-                </p>
-              )}
-
-              <div className="flex flex-col gap-3 pt-3">
-                <Button type="submit" disabled={isVerifying} className="w-full bg-linear-to-r from-brand-leaf to-brand-green hover:brightness-105">
-                  {isVerifying ? (<><Loader2 className="w-4 h-4 animate-spin mr-2" />Verifying…</>) : "Verify Identity"}
-                </Button>
-                <Button type="button" variant="outline" onClick={() => handleOpenChange(false)} disabled={isVerifying} className="w-full">
-                  Cancel
-                </Button>
-              </div>
-            </form>
-          </>
+          <VerifyIdentityStep
+            form={form}
+            programs={programs}
+            isLoadingPrograms={isLoadingPrograms}
+            programLoadError={programLoadError}
+            isVerifying={isVerifying}
+            verifyError={verifyError}
+            onSubmit={onVerifySubmit}
+            onCancel={() => handleOpenChange(false)}
+          />
         )}
 
         {step === "email" && (
-          <>
-            <DialogHeader className="items-center text-center relative z-10">
-              <DialogTitle className="text-2xl font-extrabold bg-linear-to-r from-brand-leaf to-brand-green text-transparent bg-clip-text w-full text-center">
-                Identity Verified
-              </DialogTitle>
-              <DialogDescription className="text-muted-foreground text-sm max-w-sm text-justify">
-                {verifiedStudentName ? `Welcome, ${verifiedStudentName}. ` : ""}
-                Please confirm to send the verification link.
-              </DialogDescription>
-            </DialogHeader>
+          <ConfirmEmailStep
+            studentName={verifiedStudentName}
+            maskedEmail={maskedEmail}
+            isSending={isSending}
+            onConfirmSend={handleSendRegisteredLink}
+            onUseDifferentEmail={() => {
+              resetRecoveryState();
+              setStep("new-email");
+            }}
+            onBack={() => setStep("verify")}
+          />
+        )}
 
-            <form onSubmit={handleSendLink} className="space-y-5 mt-6">
-              <div className="bg-primary/5 p-4 rounded-xl border border-primary/10 text-center space-y-1">
-                <p className="text-xs text-brand-green font-bold">Registered Email Address</p>
-                <p className="text-lg font-bold font-mono text-foreground break-all">{maskedEmail}</p>
-              </div>
-              <p className="text-xs text-center text-muted-foreground max-w-xs mx-auto leading-relaxed">
-                For security reasons, the update link will be sent strictly to the registered email address associated with your student record.
-              </p>
-
-              <div className="flex flex-col gap-3 pt-3">
-                <Button type="submit" disabled={isSending} className="w-full bg-linear-to-r from-brand-leaf to-brand-green hover:brightness-105">
-                  {isSending ? (<><Loader2 className="w-4 h-4 animate-spin mr-2" />Sending Link…</>) : (<span>Send Update Link</span>)}
-                </Button>
-                <Button type="button" variant="outline" onClick={() => setStep("verify")} disabled={isSending} className="w-full">
-                  <ChevronLeft className="w-4 h-4 mr-1" />Back
-                </Button>
-              </div>
-            </form>
-          </>
+        {step === "new-email" && (
+          <NewEmailRecoveryStep
+            studentName={verifiedStudentName}
+            hasValidEmail={hasValidEmail}
+            emailIssue={emailIssue}
+            maskedEmail={maskedEmail}
+            newEmail={newEmail}
+            confirmNewEmail={confirmNewEmail}
+            error={newEmailError}
+            isSending={isSending}
+            recaptchaVerified={recaptchaVerified}
+            onNewEmailChange={(v) => {
+              setNewEmail(v);
+              if (newEmailError) setNewEmailError(null);
+            }}
+            onConfirmNewEmailChange={(v) => {
+              setConfirmNewEmail(v);
+              if (newEmailError) setNewEmailError(null);
+            }}
+            onRecaptchaVerify={(t) => {
+              setRecaptchaToken(t);
+              if (newEmailError) setNewEmailError(null);
+            }}
+            onRecaptchaExpire={() => setRecaptchaToken(null)}
+            onSubmit={handleSendNewEmailLink}
+            onBack={() => setStep(hasValidEmail ? "email" : "verify")}
+          />
         )}
 
         {step === "sent" && (
-          <>
-            <DialogHeader className="items-center text-center relative z-10">
-              <DialogTitle className="text-2xl font-extrabold bg-linear-to-r from-brand-leaf to-brand-green text-transparent bg-clip-text w-full text-center">
-                Update Link Sent
-              </DialogTitle>
-              <DialogDescription className="text-muted-foreground text-sm max-w-sm">
-                We&apos;ve sent an update link to:{" "}
-                <span className="font-bold text-foreground font-mono">{maskedEmail}{" "}</span>.
-                Click the link in the email to update your record.
-              </DialogDescription>
-            </DialogHeader>
-
-            <div className="space-y-5 mt-6">
-              <p className="text-xs text-center text-muted-foreground">
-                If you didn&apos;t receive the email, please check your spam folder or try again in a few minutes.
-              </p>
-              <Button onClick={() => handleOpenChange(false)} className="w-full bg-linear-to-r from-brand-leaf to-brand-green hover:brightness-105">
-                Close
-              </Button>
-            </div>
-          </>
+          <LinkSentStep
+            sentToDisplay={sentToDisplay}
+            isEmailChange={sentIsEmailChange}
+            onClose={() => handleOpenChange(false)}
+          />
         )}
       </DialogContent>
     </Dialog>
